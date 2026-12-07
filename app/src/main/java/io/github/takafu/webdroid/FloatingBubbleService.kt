@@ -4,12 +4,14 @@ import android.animation.AnimatorSet
 import android.animation.ObjectAnimator
 import android.animation.ValueAnimator
 import android.annotation.SuppressLint
+import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ServiceInfo
 import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.LinearGradient
@@ -40,6 +42,9 @@ class FloatingBubbleService : Service() {
 
     companion object {
         private var instance: FloatingBubbleService? = null
+
+        /** True once onCreate has run and the overlay window exists. */
+        fun isRunning(): Boolean = instance != null
         private const val ACTION_RESTORE_OVERLAYS = "io.github.takafu.webdroid.RESTORE_OVERLAYS"
         private const val NOTIFICATION_CHANNEL_ID = "browser_restore"
         private const val RESTORE_NOTIFICATION_ID = 2
@@ -49,12 +54,16 @@ class FloatingBubbleService : Service() {
         const val UA_MODE_GOOGLE_LOGIN = "google-login"
         const val UA_MODE_CUSTOM = "custom"
 
-        // Desktop Chrome (default) - for full-featured web apps
-        private const val UA_DESKTOP = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+        // The default is the engine's own UA, unmodified. Overriding it to a
+        // desktop string does not make this a desktop browser: WebGL, fonts,
+        // canvas and the Android system WebView build all still say Android, so
+        // the mismatch is what a fingerprinting script looks for. Use the
+        // fingerprint API when the identity needs to change.
+        private var engineUa: String? = null
 
-        // Android Chrome without "wv" token - bypasses Google's WebView detection
-        // Google checks for: 1) "wv" in UA string, 2) window.chrome object existence
-        // This UA combined with window.chrome injection allows Google login in WebView
+        // Android Chrome without the "wv" token - bypasses Google's WebView
+        // detection. Google checks: 1) "wv" in UA, 2) window.chrome existence.
+        // This UA plus window.chrome injection allows Google login in WebView.
         private const val UA_GOOGLE_LOGIN = "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
 
         // Current UA mode
@@ -72,8 +81,18 @@ class FloatingBubbleService : Service() {
         // Get current UA string
         fun getCurrentUa(): String = when (currentUaMode) {
             UA_MODE_GOOGLE_LOGIN -> UA_GOOGLE_LOGIN
-            UA_MODE_CUSTOM -> customUa ?: UA_DESKTOP
-            else -> UA_DESKTOP
+            UA_MODE_CUSTOM -> customUa ?: engineDefaultUa()
+            else -> engineDefaultUa()
+        }
+
+        /** The WebView's own UA, captured before anything overrides it. */
+        fun engineDefaultUa(): String {
+            engineUa?.let { return it }
+            val captured = instance?.let {
+                android.webkit.WebSettings.getDefaultUserAgent(it)
+            } ?: UA_GOOGLE_LOGIN
+            engineUa = captured
+            return captured
         }
 
         // Set UA mode
@@ -101,6 +120,122 @@ class FloatingBubbleService : Service() {
 
         // Check if google-login mode (for conditional JS injection)
         fun isGoogleLoginMode(): Boolean = currentUaMode == UA_MODE_GOOGLE_LOGIN
+
+        // Fingerprint supplied by the caller. Kept here rather than in the
+        // activity so it survives navigation and is reachable from the HTTP
+        // thread. A profile carrying a userAgent also drives the WebView's UA
+        // string, so the token and the request headers cannot disagree.
+        @Volatile
+        private var fingerprint: FingerprintProfile = FingerprintProfile()
+
+        /**
+         * When set, Content-Security-Policy headers are removed from responses
+         * whose host matches [cspHosts].
+         *
+         * WebView has no switch for this. A strict `script-src` blocks injected
+         * code before it runs, and the only place to intervene is the response
+         * headers, so this is off by default and enabled per host by the caller.
+         */
+        @Volatile
+        private var ignoreCsp: Boolean = false
+
+        @Volatile
+        private var cspHosts: Regex = Regex(".*")
+
+        fun isIgnoringCsp(): Boolean = ignoreCsp
+
+        /**
+         * Enable CSP stripping for hosts matching [pattern] (a regular
+         * expression). Pass an empty pattern to strip for every host.
+         */
+        fun setIgnoreCsp(enabled: Boolean, pattern: String = ".*"): Boolean {
+            val re = try {
+                Regex(pattern.ifBlank { ".*" })
+            } catch (e: Exception) {
+                return false
+            }
+            ignoreCsp = enabled
+            cspHosts = re
+            return true
+        }
+
+        fun getFingerprint(): FingerprintProfile = fingerprint
+
+        /**
+         * Rebuild the WebView in place.
+         *
+         * Only for cases where the profile does not change. A reset goes
+         * through [FullReset], which builds the instance itself so the profile
+         * can be attached before anything loads.
+         */
+        fun rebuildWebView() {
+            android.os.Handler(android.os.Looper.getMainLooper()).post {
+                instance?.let { svc ->
+                    try {
+                        BrowserActivity.webView?.let { old ->
+                            (old.parent as? android.view.ViewGroup)?.removeView(old)
+                            old.destroy()
+                        }
+                    } catch (e: Exception) {
+                        android.util.Log.w("FloatingBubble", "old WebView destroy failed", e)
+                    }
+                    BrowserActivity.webView = null
+                    svc.doAdoptWebView(WebView(svc))
+                }
+            }
+        }
+
+        /**
+         * Wire up a WebView built elsewhere — a reset creates it so the profile
+         * can be attached before anything loads — and put it in the container.
+         */
+        fun adoptWebView(fresh: WebView) {
+            android.os.Handler(android.os.Looper.getMainLooper()).post {
+                try {
+                    val svc = instance
+                    if (svc == null) {
+                        // Without the service there is no window to attach to,
+                        // and an unattached WebView silently refuses to run any
+                        // JavaScript — the failure would surface much later as
+                        // "evaluateJavascript returned null".
+                        android.util.Log.e("FloatingBubble",
+                            "adoptWebView: service is not running")
+                        return@post
+                    }
+                    svc.doAdoptWebView(fresh)
+                } catch (e: Exception) {
+                    android.util.Log.e("FloatingBubble", "WebView adopt failed", e)
+                }
+            }
+        }
+
+        fun setFingerprint(profile: FingerprintProfile): Boolean {
+            fingerprint = profile
+            profile.userAgent?.let { ua ->
+                currentUaMode = UA_MODE_CUSTOM
+                customUa = ua
+            }
+            instance?.applyFingerprint()
+            return true
+        }
+
+        /**
+         * Clear the profile and put the engine back the way it was.
+         *
+         * Clearing only the profile left `WebSettings.userAgentString` at
+         * whatever the last profile set, so the page kept reporting a UA
+         * nothing else agreed with — the overrides were gone but the lie
+         * remained. The UA mode is restored here for the same reason.
+         */
+        fun clearFingerprint() {
+            fingerprint = FingerprintProfile()
+            currentUaMode = UA_MODE_DEFAULT
+            customUa = null
+            instance?.applyFingerprint()
+        }
+
+        // Script injected at document start on every frame.
+        fun fingerprintScript(): String = FingerprintScript.build(fingerprint)
     }
 
     private lateinit var windowManager: WindowManager
@@ -139,7 +274,26 @@ class FloatingBubbleService : Service() {
     override fun onCreate() {
         super.onCreate()
         instance = this
+
+        // A service started with startForegroundService() must post its
+        // notification within five seconds or the platform kills the process
+        // with ForegroundServiceDidNotStartInTimeException. This service is
+        // started that way from AutomationService, so it has to satisfy the
+        // contract before doing any work.
+        startAsForeground()
+
         windowManager = getSystemService(WINDOW_SERVICE) as WindowManager
+
+        // Every view below is added with TYPE_APPLICATION_OVERLAY, which throws
+        // BadTokenException unless the user granted "display over other apps".
+        // Check first and surface the prompt instead of crashing the service.
+        if (!canDrawOverlays()) {
+            android.util.Log.w("FloatingBubble",
+                "SYSTEM_ALERT_WINDOW not granted; overlay UI disabled")
+            requestOverlayPermission()
+            stopSelf()
+            return
+        }
 
         // Initialize WebView
         if (BrowserActivity.webView == null) {
@@ -148,6 +302,54 @@ class FloatingBubbleService : Service() {
 
         createBubble()
         createHiddenWebViewContainer()
+    }
+
+    private fun canDrawOverlays(): Boolean =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M)
+            android.provider.Settings.canDrawOverlays(this)
+        else true
+
+    private fun requestOverlayPermission() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            try {
+                startActivity(Intent(
+                    android.provider.Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                    android.net.Uri.parse("package:$packageName")
+                ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            } catch (e: Exception) {
+                android.util.Log.e("FloatingBubble", "overlay permission intent failed", e)
+            }
+        }
+    }
+
+    private fun startAsForeground() {
+        val channelId = "browser_overlay"
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val manager = getSystemService(NotificationManager::class.java)
+            if (manager.getNotificationChannel(channelId) == null) {
+                manager.createNotificationChannel(NotificationChannel(
+                    channelId, "Browser overlay", NotificationManager.IMPORTANCE_LOW
+                ).apply { description = "Floating browser window" })
+            }
+        }
+        val notification = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O)
+            Notification.Builder(this, channelId)
+        else
+            @Suppress("DEPRECATION") Notification.Builder(this)
+        notification
+            .setContentTitle("Browser Automation")
+            .setContentText("Floating browser running")
+            .setSmallIcon(android.R.drawable.ic_menu_view)
+            .setOngoing(true)
+        val built = notification.build()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            startForeground(
+                3, built,
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+            )
+        } else {
+            startForeground(3, built)
+        }
     }
 
     private fun createHiddenWebViewContainer() {
@@ -1264,7 +1466,20 @@ class FloatingBubbleService : Service() {
     }
 
     private fun createWebView(): WebView {
-        return WebView(this).apply {
+        val wv = WebView(this)
+        configureWebView(wv)
+        return wv
+    }
+
+    /**
+     * Apply the settings, client and hooks to an already-constructed WebView.
+     *
+     * Split out from [createWebView] so a reset can build the instance itself
+     * and attach it to a fresh profile before any of this runs — setProfile only
+     * works on a WebView that has not loaded anything.
+     */
+    fun configureWebView(wv: WebView) {
+        wv.apply {
             settings.apply {
                 javaScriptEnabled = true
                 domStorageEnabled = true
@@ -1277,10 +1492,12 @@ class FloatingBubbleService : Service() {
                 builtInZoomControls = true
                 displayZoomControls = false
 
-                // Force desktop layout with large viewport
+                // Let the page pick its own layout from the viewport meta tag,
+                // the way Chrome does. Forcing a wide viewport makes a phone
+                // render desktop CSS while still claiming to be a phone.
                 layoutAlgorithm = android.webkit.WebSettings.LayoutAlgorithm.NORMAL
 
-                // Use current UA mode (default: desktop Chrome)
+                // The engine's own UA by default; see the UA presets above.
                 userAgentString = getCurrentUa()
 
                 // Other settings
@@ -1316,6 +1533,86 @@ class FloatingBubbleService : Service() {
 
             // WebViewClient setup
             webViewClient = object : android.webkit.WebViewClient() {
+                /**
+                 * Strip Content-Security-Policy from every response.
+                 *
+                 * WebView has no setting for this: the policy is enforced by the
+                 * engine before any page script runs, so a strict `script-src`
+                 * silently drops injected code — the element is added, never
+                 * executes, and nothing reports why. Removing the header at the
+                 * response boundary is the only place it can be done.
+                 */
+                override fun shouldInterceptRequest(
+                    view: WebView?,
+                    request: android.webkit.WebResourceRequest?
+                ): android.webkit.WebResourceResponse? {
+                    val url = request?.url ?: return null
+                    if (!ignoreCsp) return null
+                    // Only the main document. Intercepting sub-resources would
+                    // bypass the engine's cookie jar and cache for every asset
+                    // and break pages that rely on them; the CSP that matters
+                    // is the one on the document itself.
+                    if (!request.isForMainFrame) return null
+                    // containsMatchIn, not matches: a caller writes a host
+                    // pattern like `x\.com`, which would never match a whole URL.
+                    if (!cspHosts.containsMatchIn(url.toString())) return null
+                    return try {
+                        val conn = java.net.URL(url.toString()).openConnection()
+                            as java.net.HttpURLConnection
+                        conn.requestMethod = request.method
+                        request.requestHeaders.forEach { (k, v) ->
+                            // Skip the encoding header: this path does not
+                            // decompress, so the body has to arrive as-is.
+                            if (!k.equals("accept-encoding", true) &&
+                                !k.equals("Accept-Encoding", true)
+                            ) conn.setRequestProperty(k, v)
+                        }
+                        conn.setRequestProperty("Accept-Encoding", "identity")
+                        conn.connectTimeout = 15000
+                        conn.readTimeout = 15000
+                        conn.instanceFollowRedirects = true
+                        val code = conn.responseCode
+                        val headers = conn.headerFields
+                            .filterKeys { it != null }
+                            .mapValues { (_, v) -> v.joinToString(",") }
+                            .toMutableMap()
+                        // The point of the interception.
+                        headers.keys.filter {
+                            it.equals("Content-Security-Policy", true) ||
+                                it.equals("Content-Security-Policy-Report-Only", true) ||
+                                it.equals("X-Content-Security-Policy", true)
+                        }.forEach { headers.remove(it) }
+                        val stream = if (code >= 400) conn.errorStream else conn.inputStream
+                        val mime = headers["Content-Type"]
+                            ?: headers["content-type"] ?: "text/html"
+                        val encoding = headers["Content-Encoding"]
+                            ?: headers["content-encoding"] ?: "utf-8"
+                        if (stream == null) {
+                            // No body to hand back; let the normal loader run.
+                            null
+                        } else {
+                            val resp = android.webkit.WebResourceResponse(
+                                mime, encoding, stream)
+                            // Reason phrase and headers are separate setters on
+                            // older WebView builds, so both paths are applied.
+                            try {
+                                resp.responseHeaders = headers
+                            } catch (_: Throwable) {
+                            }
+                            try {
+                                resp.setStatusCodeAndReasonPhrase(
+                                    code, if (code >= 400) "Error" else "OK")
+                            } catch (_: Throwable) {
+                            }
+                            resp
+                        }
+                    } catch (e: Exception) {
+                        // Any failure falls through to the normal loader rather
+                        // than breaking the page.
+                        null
+                    }
+                }
+
                 override fun onPageStarted(view: WebView?, url: String?, favicon: android.graphics.Bitmap?) {
                     super.onPageStarted(view, url, favicon)
                     AutomationService.onPageEvent("page_started", url ?: "")
@@ -1323,6 +1620,14 @@ class FloatingBubbleService : Service() {
                     // Hide auth button when page starts loading
                     android.os.Handler(android.os.Looper.getMainLooper()).post {
                         authButton?.visibility = View.GONE
+                    }
+
+                    // Install the caller's fingerprint before any page script
+                    // runs. onPageStarted fires before parsing begins, so this
+                    // wins the race against anti-bot collectors in <head>.
+                    val fpScript = fingerprintScript()
+                    if (fpScript.isNotEmpty()) {
+                        view?.evaluateJavascript(fpScript, null)
                     }
 
                     // Inject JavaScript to avoid WebView detection (only in google-login mode)
@@ -1764,8 +2069,77 @@ class FloatingBubbleService : Service() {
     // Apply current UA to WebView (called when UA mode changes)
     private fun applyCurrentUa() {
         android.os.Handler(android.os.Looper.getMainLooper()).post {
-            BrowserActivity.webView?.settings?.userAgentString = getCurrentUa()
+            val webView = BrowserActivity.webView ?: return@post
+            webView.settings.userAgentString = getCurrentUa()
+            // WebSettings only affects the next document, so without a reload
+            // the page keeps reporting the old UA and the change looks ignored.
+            webView.reload()
         }
+    }
+
+    /**
+     * Push the current [FingerprintProfile] into the live WebView.
+     *
+     * The UA string has to be set on WebSettings before the next load, because
+     * it is also what goes on the wire; everything else is JS and only takes
+     * effect on the next document. Reloading is the caller's decision — the API
+     * exposes it separately so a profile change does not silently discard the
+     * page state mid-flow.
+     */
+    private fun applyFingerprint() {
+        android.os.Handler(android.os.Looper.getMainLooper()).post {
+            val webView = BrowserActivity.webView ?: return@post
+            // Always write the UA, not only when a profile supplies one: after
+            // a reset there is no profile UA, and leaving the previous value in
+            // WebSettings is what kept a cleared fingerprint alive.
+            webView.settings.userAgentString = getCurrentUa()
+            // Reload first so the injection runs against a fresh document; the
+            // script is idempotent, and onPageStarted installs it anyway.
+            webView.reload()
+            val script = fingerprintScript()
+            if (script.isNotEmpty()) {
+                webView.evaluateJavascript(script, null)
+            }
+        }
+    }
+
+    private fun doAdoptWebView(fresh: WebView) {
+        BrowserActivity.webView = fresh
+        configureWebView(fresh)
+        // The WebView has to be attached to a window before it will run
+        // JavaScript, so it always goes into a container — creating one if the
+        // service never made the hidden container (a reset can run before the
+        // bubble is up).
+        val container = hiddenWebViewContainer ?: run {
+            val created = FrameLayout(this).apply { alpha = 0.02f }
+            val params = WindowManager.LayoutParams(
+                1080, 1920,
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O)
+                    WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+                else
+                    WindowManager.LayoutParams.TYPE_PHONE,
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                    WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE,
+                PixelFormat.TRANSLUCENT
+            ).apply {
+                gravity = Gravity.TOP or Gravity.START
+                x = 0
+                y = 0
+            }
+            try {
+                windowManager.addView(created, params)
+                hiddenWebViewContainer = created
+            } catch (e: Exception) {
+                android.util.Log.e("FloatingBubble",
+                    "hidden container unavailable; WebView will not execute", e)
+            }
+            created
+        }
+        container.removeAllViews()
+        container.addView(fresh, FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.MATCH_PARENT,
+            FrameLayout.LayoutParams.MATCH_PARENT
+        ))
     }
 
     fun captureScreenshot(): String? {

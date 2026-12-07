@@ -1,5 +1,83 @@
 # Troubleshooting
 
+## Runtime Errors
+
+### The app installs but nothing happens
+
+**Cause:** the overlay permission was never granted.
+
+Every view is added with `TYPE_APPLICATION_OVERLAY`, which throws
+`BadTokenException` without "display over other apps". The service checks the
+grant on start, opens the settings screen, and stops itself — so there is no
+crash, but also no browser.
+
+**Fix:** grant it, then relaunch.
+
+```bash
+adb shell am start -a android.settings.action.MANAGE_OVERLAY_PERMISSION
+# or: Settings → Apps → Browser Automation → Display over other apps
+```
+
+Verify:
+
+```bash
+adb shell appops get io.github.takafu.webdroid SYSTEM_ALERT_WINDOW
+```
+
+### `ForegroundServiceDidNotStartInTimeException`
+
+**Cause:** a service started with `startForegroundService()` did not post its
+notification within five seconds.
+
+Both services now post theirs in `onCreate()`, and the manifest declares
+`foregroundServiceType` for each. If this reappears, check that the manifest
+entry still carries `android:foregroundServiceType="specialUse"` — the platform
+rejects `startForeground()` from a service that does not declare one.
+
+### `IllegalStateException: Not allowed to start service`
+
+**Cause:** `startService()` was used from a background context on Android 8+.
+
+`BrowserActivity` now uses `startForegroundService()`.
+
+---
+
+## Fingerprint
+
+### `Fingerprint is self-contradictory`
+
+The profile was rejected, not applied. The response lists the exact pairs that
+cannot both be true:
+
+```json
+{"success":false,"error":"Fingerprint is self-contradictory",
+ "inconsistencies":["platform \"Win32\" contradicts Android (expected Linux armv8l)"]}
+```
+
+This is intentional. A desktop plugin list on an Android UA, a GeForce renderer,
+a landscape screen or `maxTouchPoints: 0` are what a spoof check compares — the
+request would be wasted. Check a profile without applying it:
+
+```bash
+curl -X POST http://localhost:8765/fingerprint/validate \
+  -H "Content-Type: application/json" -d @profile.json
+```
+
+### The profile is set but the page still reports the old values
+
+Setting a profile does not reload. Call apply:
+
+```bash
+curl -X POST http://localhost:8765/fingerprint/apply
+curl -s http://localhost:8765/fingerprint/probe | jq '.probe'
+```
+
+If `probe` still shows engine values, the page was loaded before injection —
+reload it. The script runs on `onPageStarted`, so a document already in flight
+when the profile was set will not have it.
+
+---
+
 ## Build Errors
 
 ### AAPT2 Daemon Error
@@ -8,10 +86,13 @@
 AAPT2 aapt2-8.7.3-12006047-linux Daemon: Unexpected error
 ```
 
-**Fix:** Add to `gradle.properties`:
+**Fix (Termux only):** add to `gradle.properties`:
 ```properties
 android.aapt2FromMavenOverride=/data/data/com.termux/files/usr/bin/aapt2
 ```
+
+The CI workflow strips this line, because that path does not exist on a runner
+and the Android plugin resolves aapt2 from the SDK instead.
 
 ---
 

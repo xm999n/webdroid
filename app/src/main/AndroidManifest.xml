@@ -53,7 +53,12 @@
         <service
             android:name=".FloatingBubbleService"
             android:exported="false"
-            android:enabled="true" />
+            android:enabled="true"
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="Floating browser overlay window" />
+        </service>
     </application>
 
 </manifest>

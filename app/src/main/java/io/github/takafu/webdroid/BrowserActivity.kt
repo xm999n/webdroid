@@ -20,9 +20,18 @@ class BrowserActivity : Activity() {
 
         instance = this
 
-        // Start services then finish
-        startService(Intent(this, AutomationService::class.java))
-        startService(Intent(this, FloatingBubbleService::class.java))
+        // Both services post a foreground notification, so they must be started
+        // with startForegroundService() on O+. Using startService() here throws
+        // IllegalStateException once this activity finishes, which is immediate.
+        val automation = Intent(this, AutomationService::class.java)
+        val bubble = Intent(this, FloatingBubbleService::class.java)
+        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
+            startForegroundService(automation)
+            startForegroundService(bubble)
+        } else {
+            startService(automation)
+            startService(bubble)
+        }
         finish()
     }
 

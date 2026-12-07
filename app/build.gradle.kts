@@ -32,7 +32,9 @@ android {
 }
 
 dependencies {
-    implementation("androidx.webkit:webkit:1.8.0")
+    // 1.12.0 adds the multi-profile API (ProfileStore / WebViewCompat.setProfile),
+    // which is what makes a reset possible without killing the process.
+    implementation("androidx.webkit:webkit:1.12.0")
     implementation("org.nanohttpd:nanohttpd:2.3.1")
     implementation("com.google.code.gson:gson:2.10.1")
 }

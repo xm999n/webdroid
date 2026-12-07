@@ -9,6 +9,22 @@
 
 ---
 
+## Building
+
+The APK is built by GitHub Actions, so no local Android SDK is needed. Push to
+`main` and download the artifact from the run:
+
+```bash
+gh run list -L 1
+gh run download <run-id> -n webdroid-apk
+```
+
+Tagging a commit with `v*` attaches the APKs to a GitHub release instead.
+
+The local Termux toolchain below is only needed if you want to build on-device.
+
+---
+
 ## Step 1: Termux Development Environment
 
 ### Install Packages
